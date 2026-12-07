@@ -15,6 +15,8 @@ use crate::parser::{self, Command, Op, Redirect, RedirectKind};
 #[derive(Default)]
 pub struct Shell {
     pub aliases: BTreeMap<String, String>,
+    // Shell variables that are not exported, exported ones live in the environment
+    pub vars: BTreeMap<String, String>,
     // Exit status of the last command
     pub status: i32,
     // Set by `exit`
@@ -24,12 +26,36 @@ pub struct Shell {
 // Single command of a pipeline, `None` means inherit from the shell
 struct Stage {
     args: Vec<String>,
+    // `NAME=value` given before the command
+    assignments: Vec<(String, String)>,
     stdin: Option<OwnedFd>,
     stdout: Option<OwnedFd>,
     stderr: Option<OwnedFd>,
 }
 
 impl Shell {
+    // Value of `$name`, empty if unset
+    pub fn var(&self, name: &str) -> String {
+        match name {
+            "?" => self.status.to_string(),
+            "$" => process::id().to_string(),
+            _ => match self.vars.get(name) {
+                Some(value) => value.clone(),
+                None => env::var(name).unwrap_or_default(),
+            },
+        }
+    }
+
+    // Like bash, assigning to an exported variable updates the environment
+    pub fn set_var(&mut self, name: &str, value: &str) {
+        if env::var_os(name).is_some() {
+            // SAFETY: the shell is single-threaded, nobody else touches env meanwhile
+            unsafe { env::set_var(name, value) };
+        } else {
+            self.vars.insert(name.to_string(), value.to_string());
+        }
+    }
+
     pub fn run_line(&mut self, line: &str) {
         let chain = parser::expand_aliases(line, &self.aliases).and_then(|line| parser::parse(&line));
         let chain = match chain {
@@ -58,7 +84,7 @@ impl Shell {
     }
 
     fn run_pipeline(&mut self, pipeline: &[Command]) -> i32 {
-        let stages = match prepare_stages(pipeline) {
+        let stages = match prepare_stages(pipeline, &|name| self.var(name)) {
             Ok(stages) => stages,
             Err(e) => {
                 eprintln!("rust-shell: {e}");
@@ -70,8 +96,15 @@ impl Shell {
         let mut children = Vec::new();
         let mut builtin_stages = Vec::new();
         // Spawn external commands first, so a builtin never blocks on a full pipe
+        let single = stages.len() == 1;
         for (i, mut stage) in stages.into_iter().enumerate() {
             match stage.args.first() {
+                // Only assignments, they set shell variables (in a pipeline they'd be lost anyway)
+                None if single => {
+                    for (name, value) in &stage.assignments {
+                        self.set_var(name, value);
+                    }
+                }
                 None => {}
                 Some(name) if BUILTINS.contains(&name.as_str()) => {
                     // Builtins don't read stdin
@@ -112,10 +145,29 @@ impl Shell {
             Some(fd) => Box::new(File::from(fd)),
             None => Box::new(io::stderr()),
         };
+        // `NAME=value builtin` changes the variable only while the builtin runs
+        let saved: Vec<_> = stage
+            .assignments
+            .iter()
+            .map(|(name, _)| (name.clone(), env::var_os(name)))
+            .collect();
+        for (name, value) in &stage.assignments {
+            // SAFETY: the shell is single-threaded, nobody else touches env meanwhile
+            unsafe { env::set_var(name, value) };
+        }
         let result = builtins::run(self, &stage.args, &mut *out, &mut *err).and_then(|status| {
             out.flush()?;
             Ok(status)
         });
+        for (name, old) in saved {
+            // SAFETY: same as above
+            unsafe {
+                match old {
+                    Some(value) => env::set_var(&name, value),
+                    None => env::remove_var(&name),
+                }
+            }
+        }
         match result {
             Ok(status) => status,
             // Reader went away, e.g. `ls | head -1`
@@ -128,12 +180,17 @@ impl Shell {
     }
 }
 
-fn prepare_stages(pipeline: &[Command]) -> Result<Vec<Stage>, String> {
+fn prepare_stages(pipeline: &[Command], var: &dyn Fn(&str) -> String) -> Result<Vec<Stage>, String> {
     let mut stages = Vec::new();
     let mut prev_reader: Option<OwnedFd> = None;
     for (i, command) in pipeline.iter().enumerate() {
         let mut stage = Stage {
-            args: command.args.iter().flat_map(expand_word).collect(),
+            args: command.args.iter().flat_map(|word| expand_word(word, var)).collect(),
+            assignments: command
+                .assignments
+                .iter()
+                .map(|(name, value)| (name.clone(), expand_text(value, var)))
+                .collect(),
             stdin: prev_reader.take(),
             stdout: None,
             stderr: None,
@@ -143,17 +200,21 @@ fn prepare_stages(pipeline: &[Command]) -> Result<Vec<Stage>, String> {
             stage.stdout = Some(writer.into());
             prev_reader = Some(reader.into());
         }
-        apply_redirects(&mut stage, &command.redirects)?;
+        apply_redirects(&mut stage, &command.redirects, var)?;
         stages.push(stage);
     }
     Ok(stages)
 }
 
-fn apply_redirects(stage: &mut Stage, redirects: &[Redirect]) -> Result<(), String> {
+fn apply_redirects(
+    stage: &mut Stage,
+    redirects: &[Redirect],
+    var: &dyn Fn(&str) -> String,
+) -> Result<(), String> {
     for redirect in redirects {
         match redirect {
             Redirect::File(kind, target) => {
-                let path = expand_text(target);
+                let path = expand_text(target, var);
                 let file = open(*kind, &path).map_err(|e| format!("{path}: {}", error_text(&e)))?;
                 match kind {
                     RedirectKind::In => stage.stdin = Some(file.into()),
@@ -211,6 +272,7 @@ fn spawn(stage: Stage) -> Result<Child, i32> {
     let mut command = process::Command::new(path);
     command.arg0(name);
     command.args(&stage.args[1..]);
+    command.envs(stage.assignments);
     if let Some(fd) = stage.stdin {
         command.stdin(fd);
     }

@@ -213,3 +213,33 @@ fn tilde_and_dot_expand_to_paths() {
     );
     assert_eq!(out.stdout, expected);
 }
+
+#[test]
+fn variables_expand_and_split_like_bash() {
+    let sb = Sandbox::new("vars");
+    sb.touch("a.txt");
+    sb.touch("b.txt");
+    let script = "X=hello\nL='one  two *.txt'\nE=\n\
+        echo $X ${X}! \"$X there\" '$X' \\$X\n\
+        printf '<%s>' $L $E \"$L\" \"$E\"; echo\n\
+        false; echo $?\n";
+    let out = sb.run(script);
+    let expected = "hello hello! hello there $X $X\n\
+        <one><two><a.txt><b.txt><one  two *.txt><>\n\
+        1\n";
+    assert_eq!(out.stdout, expected);
+    assert_eq!(out.stderr, "");
+}
+
+#[test]
+fn export_and_prefix_assignments_reach_child_processes() {
+    let sb = Sandbox::new("export");
+    let script = "V=local\n\
+        sh -c 'echo [$V]'\n\
+        export V\n\
+        sh -c 'echo [$V]'\n\
+        P=once sh -c 'echo [$P]'; echo [$P]\n\
+        unset V; sh -c 'echo [$V]'\n";
+    let out = sb.run(script);
+    assert_eq!(out.stdout, "[]\n[local]\n[once]\n[]\n[]\n");
+}

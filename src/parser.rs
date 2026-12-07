@@ -16,6 +16,8 @@ pub enum Part {
     Text(String),
     // Text from quotes or a `\` escape, used as is
     Quoted(String),
+    // `$name`, split into words and globbed unless quoted
+    Var { name: String, quoted: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -41,6 +43,8 @@ pub enum Redirect {
 
 #[derive(Debug, Default)]
 pub struct Command {
+    // `NAME=value` before the command name
+    pub assignments: Vec<(String, Word)>,
     pub args: Vec<Word>,
     pub redirects: Vec<Redirect>,
 }
@@ -59,6 +63,7 @@ pub type Pipeline = Vec<Command>;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Lexeme {
     Operator { separator: bool },
+    Assignment,
     Word,
     Unclosed,
     Invalid,
@@ -123,6 +128,12 @@ fn build_command(pair: Pair<Rule>) -> Command {
     let mut command = Command::default();
     for item in pair.into_inner() {
         match item.as_rule() {
+            Rule::assignment => {
+                let mut inner = item.into_inner();
+                let name = inner.next().expect("assignment has a name").as_str().to_string();
+                let value = inner.next().map(build_word).unwrap_or_default();
+                command.assignments.push((name, value));
+            }
             Rule::word => command.args.push(build_word(item)),
             Rule::redirect => command.redirects.push(build_redirect(item)),
             rule => unreachable!("unexpected {rule:?} in command"),
@@ -155,27 +166,45 @@ fn build_word(pair: Pair<Rule>) -> Word {
     for part in pair.into_inner() {
         let text = part.as_str();
         match part.as_rule() {
-            Rule::literal => word.parts.push(Part::Text(text.to_string())),
+            Rule::literal | Rule::dollar => word.parts.push(Part::Text(text.to_string())),
+            Rule::variable => word.parts.push(build_var(part, false)),
             Rule::single_quoted => word.parts.push(Part::Quoted(text[1..text.len() - 1].into())),
             Rule::escaped => word.parts.push(Part::Quoted(text[1..].into())),
             Rule::double_quoted => {
-                let mut quoted = String::new();
+                // Keeps "" as a part, so an empty quoted word stays a word
+                word.parts.push(Part::Quoted(String::new()));
                 for piece in part.into_inner() {
                     let text = piece.as_str();
                     match piece.as_rule() {
+                        Rule::variable => word.parts.push(build_var(piece, true)),
                         // Like bash, only `\"`, `\\`, `\$` and `\`` are escapes, `\n` stays as is
                         Rule::dq_escaped if matches!(&text[1..], "\"" | "\\" | "$" | "`") => {
-                            quoted.push_str(&text[1..]);
+                            push_quoted(&mut word, &text[1..]);
                         }
-                        _ => quoted.push_str(text),
+                        _ => push_quoted(&mut word, text),
                     }
                 }
-                word.parts.push(Part::Quoted(quoted));
             }
             rule => unreachable!("unexpected {rule:?} in word"),
         }
     }
     word
+}
+
+fn build_var(pair: Pair<Rule>, quoted: bool) -> Part {
+    let name = pair.into_inner().next().expect("variable has a name");
+    Part::Var {
+        name: name.as_str().to_string(),
+        quoted,
+    }
+}
+
+// Adds to the last quoted part, so "a\"b" is one part
+fn push_quoted(word: &mut Word, text: &str) {
+    match word.parts.last_mut() {
+        Some(Part::Quoted(last)) => last.push_str(text),
+        _ => word.parts.push(Part::Quoted(text.to_string())),
+    }
 }
 
 // Replaces aliases in command position. The replacement is expanded again,
@@ -217,7 +246,11 @@ fn command_names(line: &str) -> Result<Vec<Range<usize>>, String> {
         .into_inner()
         .flatten()
         .filter(|pair| pair.as_rule() == Rule::command)
-        .filter_map(|command| command.into_inner().next())
+        .filter_map(|command| {
+            command
+                .into_inner()
+                .find(|item| item.as_rule() != Rule::assignment)
+        })
         .filter(|first| {
             first.as_rule() == Rule::word
                 && first.clone().into_inner().all(|part| part.as_rule() == Rule::literal)
@@ -246,6 +279,7 @@ pub fn lex(line: &str) -> Vec<(Lexeme, Range<usize>)> {
                         ),
                     }
                 }
+                Rule::assignment => Lexeme::Assignment,
                 Rule::word => Lexeme::Word,
                 Rule::unclosed => Lexeme::Unclosed,
                 Rule::invalid => Lexeme::Invalid,
@@ -276,6 +310,33 @@ mod tests {
                 vec![text("a"), quoted("b c"), quoted("d\"e\\n")],
                 vec![quoted("*")],
                 vec![text("x"), quoted(" "), text("y")],
+            ]
+        );
+    }
+
+    #[test]
+    fn variables_and_assignments() {
+        let var = |name: &str, quoted| Part::Var {
+            name: name.into(),
+            quoted,
+        };
+        let chain = parse(r#"A=1 B= echo $X${Y}a "$? $$" '$Z' \$W $ C=2"#).unwrap();
+        let command = &chain[0].1[0];
+        let names: Vec<&str> = command.assignments.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["A", "B"]);
+        assert_eq!(command.assignments[1].1, Word::default());
+        let parts: Vec<Vec<Part>> = command.args.iter().map(|w| w.parts.clone()).collect();
+        assert_eq!(
+            parts,
+            vec![
+                vec![Part::Text("echo".into())],
+                vec![var("X", false), var("Y", false), Part::Text("a".into())],
+                vec![Part::Quoted("".into()), var("?", true), Part::Quoted(" ".into()), var("$", true)],
+                vec![Part::Quoted("$Z".into())],
+                vec![Part::Quoted("$".into()), Part::Text("W".into())],
+                vec![Part::Text("$".into())],
+                // After the command name it's a normal word
+                vec![Part::Text("C=2".into())],
             ]
         );
     }

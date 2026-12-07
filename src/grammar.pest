@@ -7,7 +7,8 @@ line     = { SOI ~ chain? ~ EOI }
 chain    = { pipeline ~ (chain_op ~ pipeline)* ~ semi? }
 chain_op = _{ and | or | semi }
 pipeline = { command ~ (pipe ~ command)* }
-command  = { (redirect | word)+ }
+// Assignments only count before the command name: `X=1 echo X=2`
+command  = { assignment+ ~ (redirect | word)* | (redirect | word)+ }
 
 and  = { "&&" }
 or   = { "||" }
@@ -18,19 +19,27 @@ redirect    = { err_to_out | redirect_op ~ word }
 err_to_out  = { "2>&1" }
 redirect_op = { "2>>" | "2>" | "&>" | ">>" | ">" | "<" }
 
-// A word is glued together from parts, e.g. `a'b c'"d"` is one word
-word          = ${ (literal | single_quoted | double_quoted | escaped)+ }
-literal       = @{ (!(WHITESPACE | meta | "'" | "\"" | "\\") ~ ANY)+ }
+assignment = ${ name ~ "=" ~ word? }
+name       = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
+
+// A word is glued together from parts, e.g. `a'b c'"$d"` is one word
+word          = ${ (literal | variable | single_quoted | double_quoted | escaped | dollar)+ }
+literal       = @{ (!(WHITESPACE | meta | "'" | "\"" | "\\" | "$") ~ ANY)+ }
 single_quoted = @{ "'" ~ (!"'" ~ ANY)* ~ "'" }
-double_quoted = ${ "\"" ~ (dq_text | dq_escaped)* ~ "\"" }
-dq_text       = @{ (!("\"" | "\\") ~ ANY)+ }
+double_quoted = ${ "\"" ~ (dq_text | dq_escaped | variable | dollar)* ~ "\"" }
+dq_text       = @{ (!("\"" | "\\" | "$") ~ ANY)+ }
 dq_escaped    = @{ "\\" ~ ANY }
 escaped       = @{ "\\" ~ ANY? }
+// `$NAME`, `${NAME}`, `$?` (last status) and `$$` (shell pid)
+variable      = ${ "$" ~ ("{" ~ name ~ "}" | name | special) }
+special       = @{ "?" | "$" }
+// A `$` that doesn't start a variable is just a character
+dollar        = @{ "$" }
 meta          = _{ "|" | "&" | ";" | "<" | ">" }
 
 // Lenient version of a line for syntax highlighting: never fails,
 // so half-typed input like `echo "abc` can still be colored
-tokens   = { SOI ~ (operator | word | unclosed | invalid)* ~ EOI }
+tokens   = { SOI ~ (operator | assignment | word | unclosed | invalid)* ~ EOI }
 operator = { err_to_out | redirect_op | and | or | semi | pipe }
 unclosed = @{ ("'" | "\"") ~ ANY* }
 invalid  = @{ ANY }

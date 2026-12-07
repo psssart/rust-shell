@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use crate::shell::Shell;
 
-pub const BUILTINS: [&str; 5] = ["alias", "cd", "exit", "ls", "pwd"];
+pub const BUILTINS: [&str; 7] = ["alias", "cd", "exit", "export", "ls", "pwd", "unset"];
 
 // io::Error without the " (os error N)" suffix
 pub fn error_text(e: &io::Error) -> String {
@@ -26,6 +26,8 @@ pub fn run(
         "alias" => alias(shell, &args[1..], out, err),
         "cd" => cd(&args[1..], out, err),
         "exit" => exit(shell, &args[1..], err),
+        "export" => export(shell, &args[1..], out, err),
+        "unset" => unset(shell, &args[1..], err),
         "ls" => ls(&args[1..], out, err),
         "pwd" => pwd(out),
         _ => unreachable!("not a builtin"),
@@ -80,6 +82,66 @@ fn exit(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> io::Result<i
     };
     shell.exit = Some(code);
     Ok(code)
+}
+
+// Valid variable name: letters, digits and `_`, not starting with a digit
+fn is_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn export(
+    shell: &mut Shell,
+    args: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> io::Result<i32> {
+    if args.is_empty() {
+        let mut vars: Vec<_> = env::vars_os()
+            .map(|(name, value)| (name.to_string_lossy().into_owned(), value))
+            .collect();
+        vars.sort();
+        for (name, value) in vars {
+            writeln!(out, "declare -x {name}=\"{}\"", value.to_string_lossy())?;
+        }
+        return Ok(0);
+    }
+
+    let mut status = 0;
+    for arg in args {
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        if !is_name(name) {
+            writeln!(err, "export: `{arg}': not a valid identifier")?;
+            status = 1;
+            continue;
+        }
+        // `export NAME` moves a shell variable into the environment
+        let value = value.or_else(|| shell.vars.get(name).cloned());
+        shell.vars.remove(name);
+        if let Some(value) = value {
+            // SAFETY: the shell is single-threaded, nobody else touches env meanwhile
+            unsafe { env::set_var(name, value) };
+        }
+    }
+    Ok(status)
+}
+
+fn unset(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> io::Result<i32> {
+    let mut status = 0;
+    for name in args {
+        if !is_name(name) {
+            writeln!(err, "unset: `{name}': not a valid identifier")?;
+            status = 1;
+            continue;
+        }
+        shell.vars.remove(name);
+        // SAFETY: the shell is single-threaded, nobody else touches env meanwhile
+        unsafe { env::remove_var(name) };
+    }
+    Ok(status)
 }
 
 fn alias(

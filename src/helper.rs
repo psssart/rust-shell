@@ -121,6 +121,8 @@ impl Highlighter for ShellHelper {
                     command_start = separator;
                     CYAN
                 }
+                // `X=1 cmd`: the command name still comes next
+                Lexeme::Assignment if command_start => "",
                 Lexeme::Word if command_start => {
                     command_start = false;
                     if self.is_command(&text.replace(['\'', '"'], "")) {
@@ -129,8 +131,8 @@ impl Highlighter for ShellHelper {
                         RED
                     }
                 }
-                Lexeme::Word if text.contains(['\'', '"']) => YELLOW,
-                Lexeme::Word => "",
+                Lexeme::Word | Lexeme::Assignment if text.contains(['\'', '"']) => YELLOW,
+                Lexeme::Word | Lexeme::Assignment => "",
                 Lexeme::Unclosed => YELLOW,
                 // Lone `&`, not supported yet
                 Lexeme::Invalid => RED,
