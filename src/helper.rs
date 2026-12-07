@@ -11,7 +11,7 @@ use rustyline::{Context, Helper, Hinter, Validator};
 
 use crate::builtins::BUILTINS;
 use crate::expand::expand_path;
-use crate::parser::{DELIMITERS, OPERATORS};
+use crate::parser::{Lexeme, lex};
 use crate::shell::{find_command, is_executable};
 
 const GREEN: &str = "\x1b[32m";
@@ -74,21 +74,6 @@ impl ShellHelper {
     }
 }
 
-// Byte length of the word at the start of `input`, quotes included
-fn word_len(input: &str) -> usize {
-    let mut quote = None;
-    for (i, c) in input.char_indices() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '\'' || c == '"' => quote = Some(c),
-            None if c.is_whitespace() || DELIMITERS.contains(&c) => return i,
-            None => {}
-        }
-    }
-    input.len()
-}
-
 impl Completer for ShellHelper {
     type Candidate = Pair;
 
@@ -124,48 +109,39 @@ impl Highlighter for ShellHelper {
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
         let mut result = String::with_capacity(line.len() * 2);
         let mut command_start = true;
-        let mut rest = line;
+        let mut copied = 0;
 
-        while let Some(c) = rest.chars().next() {
-            if c.is_whitespace() {
-                result.push(c);
-                rest = &rest[c.len_utf8()..];
-                continue;
-            }
-            let (len, color) =
-                if let Some((op, token)) = OPERATORS.iter().find(|(op, _)| rest.starts_with(op)) {
-                    command_start = token.is_separator();
-                    (op.len(), CYAN)
-                } else {
-                    match word_len(rest) {
-                        // Lone `&`, not supported yet
-                        0 => (c.len_utf8(), RED),
-                        len => {
-                            let word = &rest[..len];
-                            let color = if command_start {
-                                if self.is_command(&word.replace(['\'', '"'], "")) {
-                                    GREEN
-                                } else {
-                                    RED
-                                }
-                            } else if word.contains(['\'', '"']) {
-                                YELLOW
-                            } else {
-                                ""
-                            };
-                            command_start = false;
-                            (len, color)
-                        }
+        for (lexeme, span) in lex(line) {
+            // Spaces and comments between tokens stay as they are
+            result.push_str(&line[copied..span.start]);
+            copied = span.end;
+            let text = &line[span];
+            let color = match lexeme {
+                Lexeme::Operator { separator } => {
+                    command_start = separator;
+                    CYAN
+                }
+                Lexeme::Word if command_start => {
+                    command_start = false;
+                    if self.is_command(&text.replace(['\'', '"'], "")) {
+                        GREEN
+                    } else {
+                        RED
                     }
-                };
-
+                }
+                Lexeme::Word if text.contains(['\'', '"']) => YELLOW,
+                Lexeme::Word => "",
+                Lexeme::Unclosed => YELLOW,
+                // Lone `&`, not supported yet
+                Lexeme::Invalid => RED,
+            };
             if color.is_empty() {
-                result.push_str(&rest[..len]);
+                result.push_str(text);
             } else {
-                result.push_str(&format!("{color}{}{RESET}", &rest[..len]));
+                result.push_str(&format!("{color}{text}{RESET}"));
             }
-            rest = &rest[len..];
         }
+        result.push_str(&line[copied..]);
         Owned(result)
     }
 

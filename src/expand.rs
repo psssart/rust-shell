@@ -2,14 +2,15 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
-use crate::parser::Word;
+use crate::parser::{Part, Word};
 
 pub fn expand_word(word: &Word) -> Vec<String> {
-    if word.quoted {
-        return vec![word.text.clone()];
-    }
-    let text = expand_path(&word.text);
-    if text.contains('*') {
+    let text = expand_text(word);
+    let has_star = word
+        .parts
+        .iter()
+        .any(|part| matches!(part, Part::Text(text) if text.contains('*')));
+    if has_star {
         let matches = glob(&text);
         // Like bash, keep the pattern as is if nothing matches
         if !matches.is_empty() {
@@ -17,6 +18,19 @@ pub fn expand_word(word: &Word) -> Vec<String> {
         }
     }
     vec![text]
+}
+
+// The word as one string with `~` and `.` expanded, but no globbing
+pub fn expand_text(word: &Word) -> String {
+    let mut result = String::new();
+    for (i, part) in word.parts.iter().enumerate() {
+        match part {
+            // Only a leading unquoted `~` or `.` counts
+            Part::Text(text) if i == 0 => result.push_str(&expand_path(text)),
+            Part::Text(text) | Part::Quoted(text) => result.push_str(text),
+        }
+    }
+    result
 }
 
 // `~` -> $HOME, `.` -> current dir

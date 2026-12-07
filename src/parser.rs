@@ -1,11 +1,26 @@
 use std::collections::BTreeMap;
-use std::mem;
+use std::ops::Range;
+
+use pest::Parser;
+use pest::error::InputLocation;
+use pest::iterators::Pair;
+use pest_derive::Parser;
+
+#[derive(Parser)]
+#[grammar = "grammar.pest"]
+struct ShellParser;
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum Part {
+    // Unquoted text, subject to `~`, `.` and `*` expansion
+    Text(String),
+    // Text from quotes or a `\` escape, used as is
+    Quoted(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Word {
-    pub text: String,
-    // Quoted words are never expanded
-    pub quoted: bool,
+    pub parts: Vec<Part>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -17,40 +32,6 @@ pub enum RedirectKind {
     ErrAppend,
     Both,
 }
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Token {
-    Word(Word),
-    Pipe,
-    And,
-    Or,
-    Semi,
-    Redirect(RedirectKind),
-    ErrToOut,
-}
-
-impl Token {
-    pub fn is_separator(&self) -> bool {
-        matches!(self, Token::Pipe | Token::And | Token::Or | Token::Semi)
-    }
-}
-
-// Longest first, so `>>` is matched before `>`
-pub const OPERATORS: [(&str, Token); 11] = [
-    ("2>&1", Token::ErrToOut),
-    ("2>>", Token::Redirect(RedirectKind::ErrAppend)),
-    ("2>", Token::Redirect(RedirectKind::Err)),
-    ("&>", Token::Redirect(RedirectKind::Both)),
-    (">>", Token::Redirect(RedirectKind::Append)),
-    (">", Token::Redirect(RedirectKind::Out)),
-    ("<", Token::Redirect(RedirectKind::In)),
-    ("&&", Token::And),
-    ("||", Token::Or),
-    ("|", Token::Pipe),
-    (";", Token::Semi),
-];
-
-pub const DELIMITERS: [char; 5] = ['|', '&', ';', '<', '>'];
 
 #[derive(Debug)]
 pub enum Redirect {
@@ -64,12 +45,6 @@ pub struct Command {
     pub redirects: Vec<Redirect>,
 }
 
-impl Command {
-    fn is_empty(&self) -> bool {
-        self.args.is_empty() && self.redirects.is_empty()
-    }
-}
-
 // How a pipeline is connected to the previous one
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Op {
@@ -80,148 +55,260 @@ pub enum Op {
 
 pub type Pipeline = Vec<Command>;
 
-pub fn tokenize(line: &str) -> Result<Vec<Token>, String> {
-    let mut tokens = Vec::new();
-    let mut rest = line.trim_start();
-    while !rest.is_empty() {
-        if let Some((op, token)) = OPERATORS.iter().find(|(op, _)| rest.starts_with(op)) {
-            tokens.push(token.clone());
-            rest = &rest[op.len()..];
-        } else if rest.starts_with('&') {
-            return Err("background jobs are not supported yet".into());
-        } else {
-            let (word, len) = read_word(rest)?;
-            tokens.push(Token::Word(word));
-            rest = &rest[len..];
-        }
-        rest = rest.trim_start();
-    }
-    Ok(tokens)
+// Token kinds for syntax highlighting
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lexeme {
+    Operator { separator: bool },
+    Word,
+    Unclosed,
+    Invalid,
 }
 
-// Returns the word and how many bytes it took
-fn read_word(input: &str) -> Result<(Word, usize), String> {
-    let mut word = Word {
-        text: String::new(),
-        quoted: false,
+pub fn parse(line: &str) -> Result<Vec<(Op, Pipeline)>, String> {
+    let line_pair = parse_line(line)?;
+    let Some(chain) = line_pair.into_inner().find(|p| p.as_rule() == Rule::chain) else {
+        return Ok(Vec::new());
     };
-    let mut chars = input.char_indices();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            c if c.is_whitespace() || DELIMITERS.contains(&c) => return Ok((word, i)),
-            '\'' | '"' => {
-                word.quoted = true;
-                loop {
-                    match chars.next() {
-                        Some((_, q)) if q == c => break,
-                        // Like bash, `\n` stays as is, only `\"`, `\\`, `\$` and `\`` are escapes
-                        Some((_, '\\')) if c == '"' => match chars.next() {
-                            Some((_, escaped)) if matches!(escaped, '"' | '\\' | '$' | '`') => {
-                                word.text.push(escaped);
-                            }
-                            Some((_, other)) => {
-                                word.text.push('\\');
-                                word.text.push(other);
-                            }
-                            None => return Err(format!("unclosed quote {c}")),
-                        },
-                        Some((_, ch)) => word.text.push(ch),
-                        None => return Err(format!("unclosed quote {c}")),
-                    }
-                }
-            }
-            '\\' => {
-                word.quoted = true;
-                if let Some((_, escaped)) = chars.next() {
-                    word.text.push(escaped);
-                }
-            }
-            _ => word.text.push(c),
-        }
-    }
-    Ok((word, input.len()))
-}
 
-pub fn expand_aliases(
-    tokens: Vec<Token>,
-    aliases: &BTreeMap<String, String>,
-) -> Result<Vec<Token>, String> {
-    expand_aliases_inner(tokens, aliases, &mut Vec::new())
-}
-
-// `seen` stops loops like `alias ls='ls -a'`
-fn expand_aliases_inner(
-    tokens: Vec<Token>,
-    aliases: &BTreeMap<String, String>,
-    seen: &mut Vec<String>,
-) -> Result<Vec<Token>, String> {
     let mut result = Vec::new();
-    let mut command_start = true;
-    for token in tokens {
-        if command_start
-            && let Token::Word(word) = &token
-            && !word.quoted
-            && !seen.contains(&word.text)
-            && let Some(value) = aliases.get(&word.text)
-        {
-            seen.push(word.text.clone());
-            let expanded = expand_aliases_inner(tokenize(value)?, aliases, seen)?;
-            seen.pop();
-            command_start = expanded.last().is_none_or(Token::is_separator);
-            result.extend(expanded);
-            continue;
+    let mut op = Op::Always;
+    for pair in chain.into_inner() {
+        match pair.as_rule() {
+            Rule::pipeline => {
+                let commands = pair.into_inner().filter(|p| p.as_rule() == Rule::command);
+                result.push((op, commands.map(build_command).collect()));
+            }
+            Rule::and => op = Op::And,
+            Rule::or => op = Op::Or,
+            Rule::semi => op = Op::Always,
+            rule => unreachable!("unexpected {rule:?} in chain"),
         }
-        command_start = token.is_separator();
-        result.push(token);
     }
     Ok(result)
 }
 
-pub fn parse(tokens: Vec<Token>) -> Result<Vec<(Op, Pipeline)>, String> {
-    let mut chain = Vec::new();
-    let mut pipeline = Vec::new();
-    let mut command = Command::default();
-    let mut op = Op::Always;
-    let mut tokens = tokens.into_iter();
-
-    while let Some(token) = tokens.next() {
-        match token {
-            Token::Word(word) => command.args.push(word),
-            Token::Redirect(kind) => match tokens.next() {
-                Some(Token::Word(target)) => command.redirects.push(Redirect::File(kind, target)),
-                _ => return Err("missing file name after redirect".into()),
-            },
-            Token::ErrToOut => command.redirects.push(Redirect::ErrToOut),
-            Token::Pipe => {
-                if command.is_empty() {
-                    return Err("syntax error: missing command before `|`".into());
-                }
-                pipeline.push(mem::take(&mut command));
-            }
-            Token::And | Token::Or | Token::Semi => {
-                if command.is_empty() {
-                    // Allow trailing `;`
-                    if token == Token::Semi && pipeline.is_empty() && op == Op::Always {
-                        continue;
-                    }
-                    return Err("syntax error: missing command".into());
-                }
-                pipeline.push(mem::take(&mut command));
-                chain.push((op, mem::take(&mut pipeline)));
-                op = match token {
-                    Token::And => Op::And,
-                    Token::Or => Op::Or,
-                    _ => Op::Always,
-                };
-            }
+fn parse_line(line: &str) -> Result<Pair<'_, Rule>, String> {
+    match ShellParser::parse(Rule::line, line) {
+        Ok(mut pairs) => Ok(pairs.next().expect("line always produces a pair")),
+        Err(e) => {
+            let pos = match e.location {
+                InputLocation::Pos(pos) => pos,
+                InputLocation::Span((start, _)) => start,
+            };
+            Err(syntax_error(line, pos))
         }
     }
+}
 
-    if !command.is_empty() {
-        pipeline.push(command);
-        chain.push((op, pipeline));
-    } else if !pipeline.is_empty() || op != Op::Always {
-        return Err("syntax error: unexpected end of line".into());
+// Bash-like message for the place where parsing stopped
+fn syntax_error(line: &str, pos: usize) -> String {
+    let unclosed = lex(line).into_iter().find(|(lexeme, _)| *lexeme == Lexeme::Unclosed);
+    if let Some((_, span)) = unclosed {
+        let quote = &line[span.start..=span.start];
+        return format!("unexpected EOF while looking for matching `{quote}'");
     }
-    Ok(chain)
+    let rest = &line[pos..];
+    match rest.chars().next() {
+        None => "syntax error: unexpected end of line".into(),
+        Some(c) => {
+            let token = ShellParser::parse(Rule::operator, rest)
+                .map(|pairs| pairs.as_str().to_string())
+                .unwrap_or_else(|_| c.to_string());
+            format!("syntax error near unexpected token `{token}'")
+        }
+    }
+}
+
+fn build_command(pair: Pair<Rule>) -> Command {
+    let mut command = Command::default();
+    for item in pair.into_inner() {
+        match item.as_rule() {
+            Rule::word => command.args.push(build_word(item)),
+            Rule::redirect => command.redirects.push(build_redirect(item)),
+            rule => unreachable!("unexpected {rule:?} in command"),
+        }
+    }
+    command
+}
+
+fn build_redirect(pair: Pair<Rule>) -> Redirect {
+    let mut inner = pair.into_inner();
+    let op = inner.next().expect("redirect has an operator");
+    if op.as_rule() == Rule::err_to_out {
+        return Redirect::ErrToOut;
+    }
+    let kind = match op.as_str() {
+        "<" => RedirectKind::In,
+        ">" => RedirectKind::Out,
+        ">>" => RedirectKind::Append,
+        "2>" => RedirectKind::Err,
+        "2>>" => RedirectKind::ErrAppend,
+        "&>" => RedirectKind::Both,
+        other => unreachable!("unknown redirect {other}"),
+    };
+    let target = inner.next().expect("redirect has a target");
+    Redirect::File(kind, build_word(target))
+}
+
+fn build_word(pair: Pair<Rule>) -> Word {
+    let mut word = Word::default();
+    for part in pair.into_inner() {
+        let text = part.as_str();
+        match part.as_rule() {
+            Rule::literal => word.parts.push(Part::Text(text.to_string())),
+            Rule::single_quoted => word.parts.push(Part::Quoted(text[1..text.len() - 1].into())),
+            Rule::escaped => word.parts.push(Part::Quoted(text[1..].into())),
+            Rule::double_quoted => {
+                let mut quoted = String::new();
+                for piece in part.into_inner() {
+                    let text = piece.as_str();
+                    match piece.as_rule() {
+                        // Like bash, only `\"`, `\\`, `\$` and `\`` are escapes, `\n` stays as is
+                        Rule::dq_escaped if matches!(&text[1..], "\"" | "\\" | "$" | "`") => {
+                            quoted.push_str(&text[1..]);
+                        }
+                        _ => quoted.push_str(text),
+                    }
+                }
+                word.parts.push(Part::Quoted(quoted));
+            }
+            rule => unreachable!("unexpected {rule:?} in word"),
+        }
+    }
+    word
+}
+
+// Replaces aliases in command position. The replacement is expanded again,
+// `seen` stops loops like `alias ls='ls -a'`.
+pub fn expand_aliases(line: &str, aliases: &BTreeMap<String, String>) -> Result<String, String> {
+    expand_aliases_inner(line, aliases, &mut Vec::new())
+}
+
+fn expand_aliases_inner(
+    line: &str,
+    aliases: &BTreeMap<String, String>,
+    seen: &mut Vec<String>,
+) -> Result<String, String> {
+    let mut result = String::new();
+    let mut copied = 0;
+    for span in command_names(line)? {
+        let name = &line[span.clone()];
+        let Some(value) = aliases.get(name) else {
+            continue;
+        };
+        if seen.iter().any(|s| s == name) {
+            continue;
+        }
+        seen.push(name.to_string());
+        let expanded = expand_aliases_inner(value, aliases, seen)?;
+        seen.pop();
+        result.push_str(&line[copied..span.start]);
+        result.push_str(&expanded);
+        copied = span.end;
+    }
+    result.push_str(&line[copied..]);
+    Ok(result)
+}
+
+// Positions of unquoted command names, the only words aliases apply to
+fn command_names(line: &str) -> Result<Vec<Range<usize>>, String> {
+    let line_pair = parse_line(line)?;
+    let names = line_pair
+        .into_inner()
+        .flatten()
+        .filter(|pair| pair.as_rule() == Rule::command)
+        .filter_map(|command| command.into_inner().next())
+        .filter(|first| {
+            first.as_rule() == Rule::word
+                && first.clone().into_inner().all(|part| part.as_rule() == Rule::literal)
+        })
+        .map(|word| word.as_span().start()..word.as_span().end())
+        .collect();
+    Ok(names)
+}
+
+// Splits any input, even unfinished, into tokens with their positions
+pub fn lex(line: &str) -> Vec<(Lexeme, Range<usize>)> {
+    let Ok(mut pairs) = ShellParser::parse(Rule::tokens, line) else {
+        return Vec::new();
+    };
+    let tokens = pairs.next().expect("tokens always produces a pair");
+    tokens
+        .into_inner()
+        .filter_map(|pair| {
+            let lexeme = match pair.as_rule() {
+                Rule::operator => {
+                    let op = pair.clone().into_inner().next()?;
+                    Lexeme::Operator {
+                        separator: matches!(
+                            op.as_rule(),
+                            Rule::and | Rule::or | Rule::semi | Rule::pipe
+                        ),
+                    }
+                }
+                Rule::word => Lexeme::Word,
+                Rule::unclosed => Lexeme::Unclosed,
+                Rule::invalid => Lexeme::Invalid,
+                _ => return None,
+            };
+            Some((lexeme, pair.as_span().start()..pair.as_span().end()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Vec<Vec<Part>> {
+        let chain = parse(line).unwrap();
+        chain[0].1[0].args.iter().map(|w| w.parts.clone()).collect()
+    }
+
+    #[test]
+    fn words_are_glued_from_parts() {
+        let text = |s: &str| Part::Text(s.into());
+        let quoted = |s: &str| Part::Quoted(s.into());
+        assert_eq!(
+            args(r#"echo a'b c'"d\"e\n" \* x\ y"#),
+            vec![
+                vec![text("echo")],
+                vec![text("a"), quoted("b c"), quoted("d\"e\\n")],
+                vec![quoted("*")],
+                vec![text("x"), quoted(" "), text("y")],
+            ]
+        );
+    }
+
+    #[test]
+    fn chains_and_pipelines() {
+        let chain = parse("a | b && c || d; e;").unwrap();
+        let shape: Vec<(Op, usize)> = chain.iter().map(|(op, p)| (*op, p.len())).collect();
+        assert_eq!(shape, [(Op::Always, 2), (Op::And, 1), (Op::Or, 1), (Op::Always, 1)]);
+        assert!(parse("   # only a comment").unwrap().is_empty());
+    }
+
+    #[test]
+    fn syntax_errors() {
+        let err = |line| parse(line).unwrap_err();
+        assert_eq!(err("ls |"), "syntax error: unexpected end of line");
+        assert_eq!(err("| ls"), "syntax error near unexpected token `|'");
+        assert_eq!(err("a && || b"), "syntax error near unexpected token `||'");
+        assert_eq!(err("ls &"), "syntax error near unexpected token `&'");
+        assert_eq!(err("echo 'abc"), "unexpected EOF while looking for matching `''");
+        assert_eq!(err("echo \"a'b"), "unexpected EOF while looking for matching `\"'");
+        assert_eq!(err("echo >"), "syntax error: unexpected end of line");
+    }
+
+    #[test]
+    fn aliases_expand_in_command_position() {
+        let aliases = BTreeMap::from([
+            ("ll".to_string(), "ls -l".to_string()),
+            ("ls".to_string(), "ls -a".to_string()),
+            ("x".to_string(), "echo x | tr x y".to_string()),
+        ]);
+        let expand = |line| expand_aliases(line, &aliases).unwrap();
+        assert_eq!(expand("ll dir; echo ll | ll"), "ls -a -l dir; echo ll | ls -a -l");
+        assert_eq!(expand("'ll' && x"), "'ll' && echo x | tr x y");
+    }
 }

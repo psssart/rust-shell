@@ -9,7 +9,7 @@ use std::process::{self, Child};
 use std::{env, fs};
 
 use crate::builtins::{self, BUILTINS, error_text};
-use crate::expand::{expand_path, expand_word};
+use crate::expand::{expand_text, expand_word};
 use crate::parser::{self, Command, Op, Redirect, RedirectKind};
 
 #[derive(Default)]
@@ -31,9 +31,7 @@ struct Stage {
 
 impl Shell {
     pub fn run_line(&mut self, line: &str) {
-        let chain = parser::tokenize(line)
-            .and_then(|tokens| parser::expand_aliases(tokens, &self.aliases))
-            .and_then(parser::parse);
+        let chain = parser::expand_aliases(line, &self.aliases).and_then(|line| parser::parse(&line));
         let chain = match chain {
             Ok(chain) => chain,
             Err(e) => {
@@ -155,11 +153,7 @@ fn apply_redirects(stage: &mut Stage, redirects: &[Redirect]) -> Result<(), Stri
     for redirect in redirects {
         match redirect {
             Redirect::File(kind, target) => {
-                let path = if target.quoted {
-                    target.text.clone()
-                } else {
-                    expand_path(&target.text)
-                };
+                let path = expand_text(target);
                 let file = open(*kind, &path).map_err(|e| format!("{path}: {}", error_text(&e)))?;
                 match kind {
                     RedirectKind::In => stage.stdin = Some(file.into()),

@@ -4,4 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+pest = "2.9.7"
+pest_derive = "2.9.7"
 rustyline = { version = "19.0.0", features = ["derive"] }

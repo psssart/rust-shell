@@ -1,0 +1,36 @@
+// Grammar of one input line.
+// Spaces and `# comments` may appear between any tokens of non-atomic rules.
+WHITESPACE = _{ " " | "\t" }
+COMMENT    = _{ "#" ~ ANY* }
+
+line     = { SOI ~ chain? ~ EOI }
+chain    = { pipeline ~ (chain_op ~ pipeline)* ~ semi? }
+chain_op = _{ and | or | semi }
+pipeline = { command ~ (pipe ~ command)* }
+command  = { (redirect | word)+ }
+
+and  = { "&&" }
+or   = { "||" }
+semi = { ";" }
+pipe = @{ "|" ~ !"|" }
+
+redirect    = { err_to_out | redirect_op ~ word }
+err_to_out  = { "2>&1" }
+redirect_op = { "2>>" | "2>" | "&>" | ">>" | ">" | "<" }
+
+// A word is glued together from parts, e.g. `a'b c'"d"` is one word
+word          = ${ (literal | single_quoted | double_quoted | escaped)+ }
+literal       = @{ (!(WHITESPACE | meta | "'" | "\"" | "\\") ~ ANY)+ }
+single_quoted = @{ "'" ~ (!"'" ~ ANY)* ~ "'" }
+double_quoted = ${ "\"" ~ (dq_text | dq_escaped)* ~ "\"" }
+dq_text       = @{ (!("\"" | "\\") ~ ANY)+ }
+dq_escaped    = @{ "\\" ~ ANY }
+escaped       = @{ "\\" ~ ANY? }
+meta          = _{ "|" | "&" | ";" | "<" | ">" }
+
+// Lenient version of a line for syntax highlighting: never fails,
+// so half-typed input like `echo "abc` can still be colored
+tokens   = { SOI ~ (operator | word | unclosed | invalid)* ~ EOI }
+operator = { err_to_out | redirect_op | and | or | semi | pipe }
+unclosed = @{ ("'" | "\"") ~ ANY* }
+invalid  = @{ ANY }
