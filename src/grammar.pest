@@ -4,8 +4,9 @@ WHITESPACE = _{ " " | "\t" }
 COMMENT    = _{ "#" ~ ANY* }
 
 line     = { SOI ~ chain? ~ EOI }
-chain    = { pipeline ~ (chain_op ~ pipeline)* ~ semi? }
-chain_op = _{ and | or | semi }
+// `;` and `&` end a list of `&&`/`||`-joined pipelines, `&` runs it in the background
+chain    = { pipeline ~ (chain_op ~ pipeline)* ~ (semi | bg)? }
+chain_op = _{ and | or | semi | bg }
 pipeline = { command ~ (pipe ~ command)* }
 // Assignments only count before the command name: `X=1 echo X=2`
 command  = { assignment+ ~ (redirect | word)* | (redirect | word)+ }
@@ -13,6 +14,7 @@ command  = { assignment+ ~ (redirect | word)* | (redirect | word)+ }
 and  = { "&&" }
 or   = { "||" }
 semi = { ";" }
+bg   = @{ "&" ~ !("&" | ">") }
 pipe = @{ "|" ~ !"|" }
 
 redirect    = { err_to_out | redirect_op ~ word }
@@ -30,9 +32,9 @@ double_quoted = ${ "\"" ~ (dq_text | dq_escaped | variable | dollar)* ~ "\"" }
 dq_text       = @{ (!("\"" | "\\" | "$") ~ ANY)+ }
 dq_escaped    = @{ "\\" ~ ANY }
 escaped       = @{ "\\" ~ ANY? }
-// `$NAME`, `${NAME}`, `$?` (last status) and `$$` (shell pid)
+// `$NAME`, `${NAME}`, `$?` (last status), `$$` (shell pid) and `$!` (last background pid)
 variable      = ${ "$" ~ ("{" ~ name ~ "}" | name | special) }
-special       = @{ "?" | "$" }
+special       = @{ "?" | "$" | "!" }
 // A `$` that doesn't start a variable is just a character
 dollar        = @{ "$" }
 meta          = _{ "|" | "&" | ";" | "<" | ">" }
@@ -40,6 +42,6 @@ meta          = _{ "|" | "&" | ";" | "<" | ">" }
 // Lenient version of a line for syntax highlighting: never fails,
 // so half-typed input like `echo "abc` can still be colored
 tokens   = { SOI ~ (operator | assignment | word | unclosed | invalid)* ~ EOI }
-operator = { err_to_out | redirect_op | and | or | semi | pipe }
+operator = { err_to_out | redirect_op | and | or | semi | bg | pipe }
 unclosed = @{ ("'" | "\"") ~ ANY* }
 invalid  = @{ ANY }

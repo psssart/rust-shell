@@ -134,7 +134,7 @@ impl Highlighter for ShellHelper {
                 Lexeme::Word | Lexeme::Assignment if text.contains(['\'', '"']) => YELLOW,
                 Lexeme::Word | Lexeme::Assignment => "",
                 Lexeme::Unclosed => YELLOW,
-                // Lone `&`, not supported yet
+                // A stray character the grammar doesn't know
                 Lexeme::Invalid => RED,
             };
             if color.is_empty() {

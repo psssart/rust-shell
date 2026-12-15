@@ -1,8 +1,10 @@
 mod builtins;
 mod expand;
 mod helper;
+mod jobs;
 mod parser;
 mod shell;
+mod sys;
 
 use std::env;
 use std::io::{self, BufRead, IsTerminal};
@@ -14,23 +16,12 @@ use rustyline::{CompletionType, Config, Editor};
 use helper::ShellHelper;
 use shell::Shell;
 
-unsafe extern "C" {
-    fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
-}
-
-const SIGINT: i32 = 2;
-
-extern "C" fn on_sigint(_: i32) {}
-
 fn main() {
-    // Ctrl+C should stop the running command, not the shell.
-    // Unlike ignoring it, a handler is reset back to default in children.
-    unsafe {
-        signal(SIGINT, on_sigint);
-    }
+    sys::catch_sigint();
 
     let mut shell = Shell::default();
     if io::stdin().is_terminal() {
+        shell.interactive = true;
         if let Err(e) = interactive(&mut shell) {
             eprintln!("rust-shell: {e}");
         }
@@ -39,6 +30,7 @@ fn main() {
             let Ok(line) = line else {
                 break;
             };
+            shell.reap_jobs();
             shell.run_line(&line);
             if shell.exit.is_some() {
                 break;
@@ -62,6 +54,7 @@ fn interactive(shell: &mut Shell) -> rustyline::Result<()> {
     let _ = rl.load_history(&history);
 
     while shell.exit.is_none() {
+        shell.notify_jobs();
         if let Some(helper) = rl.helper_mut() {
             helper.aliases.clone_from(&shell.aliases);
         }

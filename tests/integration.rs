@@ -243,3 +243,40 @@ fn export_and_prefix_assignments_reach_child_processes() {
     let out = sb.run(script);
     assert_eq!(out.stdout, "[]\n[local]\n[once]\n[]\n[]\n");
 }
+
+#[test]
+fn background_jobs_run_concurrently_and_wait_collects_status() {
+    let sb = Sandbox::new("bg");
+    let script = "sleep 0.3 && echo second &\n\
+        echo first\n\
+        wait\n\
+        echo waited $?\n\
+        sh -c 'exit 3' &\n\
+        wait $!\n\
+        echo status $?\n";
+    let out = sb.run(script);
+    // `first` comes before the job's output, so the shell didn't wait for it
+    assert_eq!(out.stdout, "first\nsecond\nwaited 0\nstatus 3\n");
+    assert_eq!(out.stderr, "");
+}
+
+#[test]
+fn background_lists_run_in_a_subshell_and_show_in_jobs() {
+    let sb = Sandbox::new("jobs");
+    sb.mkdir("sub");
+    let script = "cd sub &\n\
+        wait\n\
+        pwd\n\
+        sleep 5 &\n\
+        jobs\n\
+        kill $!\n\
+        wait %1\n\
+        echo killed $?\n";
+    let out = sb.run(script);
+    // `cd` in the background doesn't move the shell itself
+    let expected = format!(
+        "{}\n[1]+  Running                 sleep 5 &\nkilled 143\n",
+        sb.path("")
+    );
+    assert_eq!(out.stdout, expected);
+}

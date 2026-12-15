@@ -59,6 +59,16 @@ pub enum Op {
 
 pub type Pipeline = Vec<Command>;
 
+// Pipelines joined with `&&`/`||`, ended by `;`, `&` or the end of the line
+#[derive(Debug)]
+pub struct List {
+    pub pipelines: Vec<(Op, Pipeline)>,
+    // Ended by `&`
+    pub background: bool,
+    // Source text, shown by `jobs`
+    pub text: String,
+}
+
 // Token kinds for syntax highlighting
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Lexeme {
@@ -69,27 +79,44 @@ pub enum Lexeme {
     Invalid,
 }
 
-pub fn parse(line: &str) -> Result<Vec<(Op, Pipeline)>, String> {
+pub fn parse(line: &str) -> Result<Vec<List>, String> {
     let line_pair = parse_line(line)?;
     let Some(chain) = line_pair.into_inner().find(|p| p.as_rule() == Rule::chain) else {
         return Ok(Vec::new());
     };
 
-    let mut result = Vec::new();
+    let mut lists = Vec::new();
+    let mut pipelines = Vec::new();
+    let mut span = 0..0;
     let mut op = Op::Always;
     for pair in chain.into_inner() {
         match pair.as_rule() {
             Rule::pipeline => {
+                if pipelines.is_empty() {
+                    span.start = pair.as_span().start();
+                }
+                span.end = pair.as_span().end();
                 let commands = pair.into_inner().filter(|p| p.as_rule() == Rule::command);
-                result.push((op, commands.map(build_command).collect()));
+                pipelines.push((op, commands.map(build_command).collect()));
             }
             Rule::and => op = Op::And,
             Rule::or => op = Op::Or,
-            Rule::semi => op = Op::Always,
+            Rule::semi | Rule::bg => {
+                lists.push(List {
+                    pipelines: std::mem::take(&mut pipelines),
+                    background: pair.as_rule() == Rule::bg,
+                    text: line[span.clone()].trim_end().to_string(),
+                });
+                op = Op::Always;
+            }
             rule => unreachable!("unexpected {rule:?} in chain"),
         }
     }
-    Ok(result)
+    if !pipelines.is_empty() {
+        let text = line[span].trim_end().to_string();
+        lists.push(List { pipelines, background: false, text });
+    }
+    Ok(lists)
 }
 
 fn parse_line(line: &str) -> Result<Pair<'_, Rule>, String> {
@@ -275,7 +302,7 @@ pub fn lex(line: &str) -> Vec<(Lexeme, Range<usize>)> {
                     Lexeme::Operator {
                         separator: matches!(
                             op.as_rule(),
-                            Rule::and | Rule::or | Rule::semi | Rule::pipe
+                            Rule::and | Rule::or | Rule::semi | Rule::bg | Rule::pipe
                         ),
                     }
                 }
@@ -295,8 +322,8 @@ mod tests {
     use super::*;
 
     fn args(line: &str) -> Vec<Vec<Part>> {
-        let chain = parse(line).unwrap();
-        chain[0].1[0].args.iter().map(|w| w.parts.clone()).collect()
+        let lists = parse(line).unwrap();
+        lists[0].pipelines[0].1[0].args.iter().map(|w| w.parts.clone()).collect()
     }
 
     #[test]
@@ -320,8 +347,8 @@ mod tests {
             name: name.into(),
             quoted,
         };
-        let chain = parse(r#"A=1 B= echo $X${Y}a "$? $$" '$Z' \$W $ C=2"#).unwrap();
-        let command = &chain[0].1[0];
+        let lists = parse(r#"A=1 B= echo $X${Y}a "$? $$" '$Z' \$W $ C=2"#).unwrap();
+        let command = &lists[0].pipelines[0].1[0];
         let names: Vec<&str> = command.assignments.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["A", "B"]);
         assert_eq!(command.assignments[1].1, Word::default());
@@ -343,10 +370,23 @@ mod tests {
 
     #[test]
     fn chains_and_pipelines() {
-        let chain = parse("a | b && c || d; e;").unwrap();
-        let shape: Vec<(Op, usize)> = chain.iter().map(|(op, p)| (*op, p.len())).collect();
-        assert_eq!(shape, [(Op::Always, 2), (Op::And, 1), (Op::Or, 1), (Op::Always, 1)]);
+        let lists = parse("a | b && c || d; e;").unwrap();
+        let shape: Vec<Vec<(Op, usize)>> = lists
+            .iter()
+            .map(|list| list.pipelines.iter().map(|(op, p)| (*op, p.len())).collect())
+            .collect();
+        assert_eq!(shape, [vec![(Op::Always, 2), (Op::And, 1), (Op::Or, 1)], vec![(Op::Always, 1)]]);
         assert!(parse("   # only a comment").unwrap().is_empty());
+    }
+
+    #[test]
+    fn background_ends_a_list() {
+        let lists = parse("a && b & c &>f; d &").unwrap();
+        let shape: Vec<(&str, bool, usize)> = lists
+            .iter()
+            .map(|list| (list.text.as_str(), list.background, list.pipelines.len()))
+            .collect();
+        assert_eq!(shape, [("a && b", true, 2), ("c &>f", false, 1), ("d", true, 1)]);
     }
 
     #[test]
@@ -355,7 +395,9 @@ mod tests {
         assert_eq!(err("ls |"), "syntax error: unexpected end of line");
         assert_eq!(err("| ls"), "syntax error near unexpected token `|'");
         assert_eq!(err("a && || b"), "syntax error near unexpected token `||'");
-        assert_eq!(err("ls &"), "syntax error near unexpected token `&'");
+        assert_eq!(err("& ls"), "syntax error near unexpected token `&'");
+        assert_eq!(err("ls & && pwd"), "syntax error near unexpected token `&&'");
+        assert_eq!(err("ls &;"), "syntax error near unexpected token `;'");
         assert_eq!(err("echo 'abc"), "unexpected EOF while looking for matching `''");
         assert_eq!(err("echo \"a'b"), "unexpected EOF while looking for matching `\"'");
         assert_eq!(err("echo >"), "syntax error: unexpected end of line");

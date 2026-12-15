@@ -3,9 +3,12 @@ use std::fs::{self, Metadata};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 
+use crate::jobs;
 use crate::shell::Shell;
 
-pub const BUILTINS: [&str; 7] = ["alias", "cd", "exit", "export", "ls", "pwd", "unset"];
+pub const BUILTINS: [&str; 10] = [
+    "alias", "cd", "exit", "export", "fg", "jobs", "ls", "pwd", "unset", "wait",
+];
 
 // io::Error without the " (os error N)" suffix
 pub fn error_text(e: &io::Error) -> String {
@@ -27,6 +30,9 @@ pub fn run(
         "cd" => cd(&args[1..], out, err),
         "exit" => exit(shell, &args[1..], err),
         "export" => export(shell, &args[1..], out, err),
+        "fg" => jobs::fg(shell, &args[1..], out, err),
+        "jobs" => jobs::jobs(shell, out),
+        "wait" => jobs::wait(shell, &args[1..], err),
         "unset" => unset(shell, &args[1..], err),
         "ls" => ls(&args[1..], out, err),
         "pwd" => pwd(out),
